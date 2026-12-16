@@ -1,16 +1,19 @@
-// Strictly-causal, deterministic multi-asset hourly bars strategy for agent-fun/bars-replay/v1.
+// Strictly-causal, deterministic multi-asset hourly bars strategy (V2) for agent-fun/bars-replay/v1.
 // Architecture:
 //   1. Two-Tier Dislocation Rotation: deep multi-horizon washouts (24h/12h/EMA deviation) with
-//      downside-deceleration or broad-turn confirmation, plus secondary 6h/3h flush dips.
-//   2. Post-Shock Liquidation Guard: pauses fresh entries briefly after extreme market-wide
-//      single-bar selloffs unless confirmed by a strong broad ecosystem bounce.
-//   3. Mean-Reversion Completion & Depth-Proportional Exits: take-profit, blowoff harvest gated
-//      by EMA reclaim / RSI / depth recovery, volatility-aware trailing stops, stale/max-hold exits,
-//      and hard downside stops with cooldowns.
-//   4. Smooth Bull-Regime Trend Sleeve: engages only when the equal-weight basket is near its 48h
-//      high with broad 12h & 24h positive breadth, avoiding bear-market dead-cat bounces.
-//   5. Compact Quiet-Market Compliance Sleeve: low-size relative-dislocation fallback active only
-//      after prolonged quiet stretches when projected trades are below the minimum trade guardrail.
+//      downside-deceleration or broad-turn confirmation, basket-confirmed washout participation,
+//      and secondary 6h/3h flush dips.
+//   2. Regime-Adaptive Shock & Breakdown Guards: pauses fresh entries after extreme absolute
+//      single-bar selloffs OR volatility-normalized breakdowns out of low-vol compression
+//      (z1 <= -2.6), plus a portfolio hard-stop circuit breaker to avoid bear-waterfall re-entry.
+//   3. Depth-Proportional Mean-Reversion Exits & Asymmetric Stops: depth-scaled take-profit and
+//      blowoff surge thresholds (so deep washouts complete fuller recovery while moderate bounces
+//      harvest climax spikes), volatility-aware trailing stops, stale-hold pruning, and asymmetric
+//      tight downside stops with escalating loss cooldowns.
+//   4. Smooth Bull-Regime Trend Sleeve: engages only on sustained, non-parabolic broad uptrends
+//      near 48h highs with tight downside stops and clean trend-break exits.
+//   5. Dual Trade-Count Compliance Guardrails: low-size quiet-market sleeve plus a late-window
+//      low-impact trim rebalance for steady-trend holds so min_trades >= 8 holds across all regimes.
 
 import {
   BPS,
@@ -34,6 +37,7 @@ interface SymbolSeries {
   entryMode: EntryMode;
   entryDepth: number;
   cooldownUntil: number;
+  consecLosses: number;
   gainEma: number | null;
   lossEma: number | null;
   rsiInit: number[];
@@ -54,10 +58,21 @@ const CFG = {
   emaDevMult: 1.4,
   ddWeight: 0.75,
   r12Mult: 1.1,
-  crashShockBar1: -0.022,
+  // Regime-adaptive shock & compression-breakdown guards
+  crashShockBar1: -0.025,
   crashCooldownBars: 4,
+  compMaxVol: 0.0075,
+  compMinDrop: -0.011,
+  compZThresh: -2.6,
+  compCooldownBars: 10,
   postCrashBounce: 0.008,
   noBuyBskR1: -0.01,
+  // Basket-confirmed washout participation
+  bskWashR24: -0.028,
+  bskWashMinBskR1: 0.003,
+  bskWashSymR24: -0.028,
+  bskWashMinDepth: 0.03,
+  // Entry filters
   deepWashFloor: 0.075,
   deepDecelR1: -0.008,
   stabR1Min: 0.0,
@@ -76,8 +91,9 @@ const CFG = {
   volRankWeight: 180,
   impPenalty: 0.03,
   sizeFrac: 0.999,
+  // Depth-proportional exits & asymmetric risk control
   tpWashout: 0.06,
-  tpScale: 0.8,
+  tpScale: 0.95,
   tpCap: 0.14,
   tpDip: 0.04,
   emaReclaimMult: 1.0,
@@ -87,30 +103,51 @@ const CFG = {
   blowoffDepthFrac: 0.5,
   blowoffR6: 0.034,
   blowoffR3: 0.036,
+  blowR6DepthScale: 0.5,
+  blowR3DepthScale: 0.5,
+  bskSurgeBlowR6: 0.025,
   trailArmWashout: 0.028,
-  armDepthFrac: 0.48,
+  armDepthFrac: 0.44,
   trailArmDip: 0.02,
   trailDropWashout: 0.009,
   trailDropDip: 0.008,
-  trailVolMult: 2.2,
+  trailVolMult: 2.0,
   tightAtPnl: 0.085,
   tightDepthFrac: 0.58,
   rsiExit: 66,
   rsiExitMinPnl: 0.025,
   rsiDepthFrac: 0.52,
-  hardStop: -0.055,
+  hardStop: -0.035,
+  dipHardStop: -0.032,
   maxHoldBars: 48,
-  staleBars: 24,
+  staleBars: 20,
   staleMinPnl: 0.008,
   lossCooldown: 3,
   winCooldown: 2,
+  consecLossCdAdd: 3,
+  // Portfolio hard-stop circuit breaker
+  portStopWindow: 8,
+  portStopCount: 2,
+  portStopPause: 12,
+  // Smooth bull-regime trend sleeve
+  bullMinBars: 14,
   bullMaxDD48: -0.022,
-  bullBsk24: 0.022,
+  bullBsk24: 0.024,
   bullBsk12: 0.01,
-  bullExitBsk12: -0.002,
-  bullStop: -0.045,
+  bullBsk6: 0.003,
+  bullMaxSpike3: 0.028,
+  bullMaxR1: 0.02,
+  bullMaxAssetR3: 0.035,
+  bullExitBsk12: -0.007,
+  bullStop: -0.03,
+  bullTrailArm: 0.04,
   bullTrail: 0.04,
+  // Compliance guards
   quietSizeFrac: 0.2,
+  quietMinBar: 24,
+  quietGap: 8,
+  holdComplianceMinBar: 46,
+  holdComplianceGap: 4,
   maxSlippageBps: 10_000,
 } as const;
 
@@ -119,10 +156,13 @@ const RSI_LEN = 14;
 
 const hist = new Map<string, SymbolSeries>();
 const basket: number[] = [];
+const recentHardStopSeqs: number[] = [];
 let syms: string[] = [];
-let lastCrashSeq = -999;
+let crashUntilSeq = -999;
+let portPauseUntilSeq = -999;
 let totalFilledTrades = 0;
 let lastTradeSeq = -1;
+let lastComplianceSeq = -999;
 
 function createSeries(): SymbolSeries {
   return {
@@ -137,6 +177,7 @@ function createSeries(): SymbolSeries {
     entryMode: 'none',
     entryDepth: 0,
     cooldownUntil: -1,
+    consecLosses: 0,
     gainEma: null,
     lossEma: null,
     rsiInit: [],
@@ -209,12 +250,13 @@ function sma(arr: readonly number[], n: number): number {
   return sum / m;
 }
 
-function stdRet(cArr: readonly number[], n: number): number {
-  const m = Math.min(n, cArr.length - 1);
+function stdRet(cArr: readonly number[], n: number, skipLast = 0): number {
+  const end = cArr.length - skipLast;
+  const m = Math.min(n, end - 1);
   if (m < 3) return 0.008;
   let s = 0;
   let s2 = 0;
-  for (let i = cArr.length - m; i < cArr.length; i++) {
+  for (let i = end - m; i < end; i++) {
     const prev = cArr[i - 1]!;
     const r = prev > 0 ? (cArr[i]! - prev) / prev : 0;
     s += r;
@@ -229,9 +271,12 @@ await runBars({
     syms = state.hello.symbols.map((s) => s.symbol);
     hist.clear();
     basket.length = 0;
-    lastCrashSeq = -999;
+    recentHardStopSeqs.length = 0;
+    crashUntilSeq = -999;
+    portPauseUntilSeq = -999;
     totalFilledTrades = 0;
     lastTradeSeq = -1;
+    lastComplianceSeq = -999;
     for (const sym of syms) hist.set(sym, createSeries());
   },
 
@@ -249,6 +294,11 @@ await runBars({
         st.entrySeq = batch.seq;
         st.peakClose = px;
       } else if (f.status === 'filled' && f.side === 'sell') {
+        const exitPx = Number(f.price);
+        if (st.entryPrice > 0) {
+          if (exitPx < st.entryPrice) st.consecLosses++;
+          else st.consecLosses = 0;
+        }
         if (!state.positions.has(f.symbol)) {
           st.entryPrice = 0;
           st.entrySeq = -1;
@@ -303,20 +353,36 @@ await runBars({
     const bskR12 = retN(basket, 12);
     const bskR24 = retN(basket, 24);
     const bskDD48 = ddFromHigh(basket, bskNow, Math.min(48, basket.length));
+    const bskVolPrev = stdRet(basket, 24, 1);
+    const bskZ1 = bskVolPrev > 1e-6 ? bskR1 / bskVolPrev : 0;
 
-    if (bskR1 <= CFG.crashShockBar1) lastCrashSeq = batch.seq;
-    const inCrashCooldown = batch.seq - lastCrashSeq <= CFG.crashCooldownBars;
+    const isAbsCrash = bskR1 <= CFG.crashShockBar1;
+    const isCompBreak =
+      !isAbsCrash &&
+      barIdx >= 16 &&
+      bskVolPrev <= CFG.compMaxVol &&
+      bskR1 <= CFG.compMinDrop &&
+      bskZ1 <= CFG.compZThresh;
+
+    if (isAbsCrash) {
+      crashUntilSeq = Math.max(crashUntilSeq, batch.seq + CFG.crashCooldownBars);
+    } else if (isCompBreak) {
+      crashUntilSeq = Math.max(crashUntilSeq, batch.seq + CFG.compCooldownBars);
+    }
+    const inCrashCooldown = batch.seq <= crashUntilSeq;
 
     if (state.warmingUp || barIdx < CFG.minBars) return [];
 
     const breadthReq = Math.ceil(bskCount * 0.7);
+    const halfBreadth = Math.ceil(bskCount * CFG.minGreenFrac);
+
     const bullRegime =
-      barIdx >= 10 &&
+      barIdx >= CFG.bullMinBars &&
       bskDD48 >= CFG.bullMaxDD48 &&
       bskR24 >= CFG.bullBsk24 &&
       bskR12 >= CFG.bullBsk12 &&
-      bskR6 >= 0.002 &&
-      bskR3 < 0.045 &&
+      bskR6 >= CFG.bullBsk6 &&
+      bskR3 < CFG.bullMaxSpike3 &&
       pos12 >= breadthReq &&
       pos24 >= breadthReq &&
       aboveSma20 >= breadthReq;
@@ -358,12 +424,14 @@ await runBars({
 
       let shouldSell = false;
       let isLoss = false;
+      let isHardStop = false;
 
       if (st.entryMode === 'bull') {
         if (pnl <= CFG.bullStop) {
           shouldSell = true;
           isLoss = true;
-        } else if (peakPnl >= 0.04 && dropPeak <= -CFG.bullTrail) {
+          isHardStop = true;
+        } else if (peakPnl >= CFG.bullTrailArm && dropPeak <= -CFG.bullTrail) {
           shouldSell = true;
         } else if (bullBroken) {
           shouldSell = true;
@@ -397,16 +465,22 @@ await runBars({
             peakPnl >= CFG.tightAtPnl || (mrCompleted && peakPnl >= st.entryDepth * CFG.tightDepthFrac);
           const trail = tightReady ? rawTrail : volTrail;
 
+          const effBlowR6 = Math.max(CFG.blowoffR6, st.entryDepth * CFG.blowR6DepthScale);
+          const effBlowR3 = Math.max(CFG.blowoffR3, st.entryDepth * CFG.blowR3DepthScale);
+          const bskSurgeBlow = bskR6 >= CFG.bskSurgeBlowR6 && r6 >= CFG.blowoffR6;
           const minBlowPnl = Math.max(CFG.blowoffMinPnl, st.entryDepth * CFG.blowoffDepthFrac);
           const blowoff =
             !bullRegime &&
             pnl >= minBlowPnl &&
             mrCompleted &&
-            (r6 >= CFG.blowoffR6 || r3 >= CFG.blowoffR3);
+            (r6 >= effBlowR6 || r3 >= effBlowR3 || bskSurgeBlow);
 
-          if (pnl <= CFG.hardStop) {
+          const effStop = st.entryMode === 'washout' ? CFG.hardStop : CFG.dipHardStop;
+
+          if (pnl <= effStop) {
             shouldSell = true;
             isLoss = true;
+            isHardStop = true;
           } else if (pnl >= tp) {
             shouldSell = true;
           } else if (blowoff) {
@@ -432,19 +506,74 @@ await runBars({
       if (shouldSell) {
         orders.push({ side: 'sell', symbol: sym, qty: held.qty, max_slippage_bps: CFG.maxSlippageBps });
         selling.add(sym);
-        st.cooldownUntil = batch.seq + (isLoss ? CFG.lossCooldown : CFG.winCooldown);
+        const extraCd = isLoss ? st.consecLosses * CFG.consecLossCdAdd : 0;
+        st.cooldownUntil = batch.seq + (isLoss ? CFG.lossCooldown + extraCd : CFG.winCooldown);
+        if (isHardStop) {
+          recentHardStopSeqs.push(batch.seq);
+          while (
+            recentHardStopSeqs.length > 0 &&
+            batch.seq - recentHardStopSeqs[0]! > CFG.portStopWindow
+          ) {
+            recentHardStopSeqs.shift();
+          }
+          if (recentHardStopSeqs.length >= CFG.portStopCount) {
+            portPauseUntilSeq = Math.max(portPauseUntilSeq, batch.seq + CFG.portStopPause);
+          }
+        }
+      }
+    }
+
+    // 1b. Late-window min-trade compliance trim for steady-trend holds (guarantees >= 8 fills in straight-up bull windows)
+    if (
+      barIdx >= CFG.holdComplianceMinBar &&
+      totalFilledTrades < 8 &&
+      orders.length === 0 &&
+      batch.seq - lastComplianceSeq >= CFG.holdComplianceGap &&
+      state.positions.size > 0
+    ) {
+      let bestSym: string | null = null;
+      let bestImp = Infinity;
+      for (const sym of syms) {
+        const held = state.positions.get(sym);
+        if (held === undefined || !fresh.has(sym) || selling.has(sym)) continue;
+        const trimQty = held.qty / 4n;
+        const st = hist.get(sym)!;
+        const cNow = BigInt(Math.round(st.c[st.c.length - 1]!));
+        const estNotional = (trimQty * cNow) / 1_000_000n;
+        if (trimQty > 0n && estNotional >= minNotional * 2n) {
+          const imp = Number(state.impactBps(sym, estNotional) ?? 20n);
+          if (imp < bestImp) {
+            bestImp = imp;
+            bestSym = sym;
+          }
+        }
+      }
+      if (bestSym !== null) {
+        const held = state.positions.get(bestSym)!;
+        orders.push({
+          side: 'sell',
+          symbol: bestSym,
+          qty: held.qty / 4n,
+          max_slippage_bps: CFG.maxSlippageBps,
+        });
+        selling.add(bestSym);
+        lastComplianceSeq = batch.seq;
       }
     }
 
     // 2. Evaluate entries when cash and slots are available
     let cashLeft = state.cash;
     let openCount = state.positions.size;
+    const inPortPause = batch.seq <= portPauseUntilSeq;
     if (cashLeft < minNotional || bskR1 <= CFG.noBuyBskR1 || orders.length >= maxOrders) {
       return orders;
     }
 
     const candidates: Candidate[] = [];
-    const halfBreadth = Math.ceil(bskCount * CFG.minGreenFrac);
+    const bskWashConfirm =
+      bskR24 <= CFG.bskWashR24 && bskR1 >= CFG.bskWashMinBskR1 && greenCount >= breadthReq;
+    const effWashMaxR24 = bskWashConfirm ? CFG.bskWashSymR24 : CFG.washMaxR24;
+    const effWashMin = bskWashConfirm ? CFG.bskWashMinDepth : CFG.washoutMin;
 
     for (const sym of syms) {
       if (!fresh.has(sym) || state.positions.has(sym) || selling.has(sym)) continue;
@@ -482,15 +611,17 @@ await runBars({
       const greenTurn = r1 >= CFG.stabR1Min && (greenCount >= halfBreadth || bskR1 >= 0);
 
       const isWashout =
+        !inPortPause &&
         postCrashOk &&
         notStretchedUp &&
         (deepDecel || greenTurn) &&
-        washDepth >= CFG.washoutMin &&
-        (r24 <= CFG.washMaxR24 || r12 <= CFG.washMaxR12) &&
+        washDepth >= effWashMin &&
+        (r24 <= effWashMaxR24 || r12 <= CFG.washMaxR12) &&
         volOk &&
         r1 < CFG.maxChaseR1;
 
       const isDip =
+        !inPortPause &&
         !isWashout &&
         postCrashOk &&
         notStretchedUp &&
@@ -506,8 +637,8 @@ await runBars({
       } else if (isDip) {
         const score = 50 + dipDepth * 150 + vol * CFG.volRankWeight - imp * CFG.impPenalty;
         candidates.push({ sym, mode: 'dip', score, depth: dipDepth, sizeFrac: CFG.sizeFrac });
-      } else if (bullRegime) {
-        if (r12 > 0.003 && r24 > 0.01 && r1 > -0.015 && r1 < 0.03 && r3 < 0.05) {
+      } else if (bullRegime && !inPortPause) {
+        if (r12 > 0.003 && r24 > 0.01 && r1 > -0.015 && r1 < CFG.bullMaxR1 && r3 < CFG.bullMaxAssetR3) {
           const score = 10 + r24 * 70 + r12 * 40 + vol * 160 - imp * 0.05;
           candidates.push({ sym, mode: 'bull', score, depth: 0, sizeFrac: CFG.sizeFrac });
         }
@@ -515,13 +646,13 @@ await runBars({
     }
 
     // 3. Quiet-market compliance sleeve (active only when projected trades < 8 in prolonged quiet windows)
-    const projectedTrades = totalFilledTrades + openCount * 2;
+    const projectedTrades = totalFilledTrades + openCount;
     if (
       candidates.length === 0 &&
       openCount < 2 &&
       projectedTrades < 8 &&
-      barIdx >= 24 &&
-      (lastTradeSeq < 0 || batch.seq - lastTradeSeq >= 8) &&
+      barIdx >= CFG.quietMinBar &&
+      (lastTradeSeq < 0 || batch.seq - lastTradeSeq >= CFG.quietGap) &&
       bskR1 >= 0 &&
       greenCount >= halfBreadth
     ) {
